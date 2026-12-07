@@ -31,15 +31,26 @@ def uri(path):
     return 'file://' + quote(path, safe='/')
 
 
-def guest_path(value):
+def guest_path(value, windows_home=None):
     if not isinstance(value, str):
         raise ValueError('Expected Guest file URI')
     u = urlsplit(value)
     path = unquote(u.path, errors='strict')
     if (u.scheme != 'file' or u.netloc or u.query or u.fragment
             or not path.startswith('/') or '\x00' in path
-            or re.match(r'^/[A-Za-z]:', path) or '\\' in path):
+            or '\\' in path):
         raise ValueError('Only Guest POSIX file URIs are accepted')
+    if re.match(r'^/[A-Za-z]:', path):
+        # Opt-in compatibility for the Windows TUI's /home/tc cwd conversion.
+        # Never resolve a host path; only accept the verified guest-home alias.
+        alias = '/C:' + windows_home if windows_home else None
+        if alias and path[:3].upper() == '/C:':
+            normalized_drive = '/C:' + path[3:]
+            if (normalized_drive == alias or normalized_drive.startswith(alias + '/')) and '..' not in normalized_drive.split('/'):
+                target = normalized_drive[3:]
+                print('GUEST HOME ALIAS:', repr(path), '->', repr(target), flush=True)
+                return target
+        raise ValueError('Only Guest POSIX file URIs are accepted; rejected drive path: ' + repr(path[:300]))
     return path
 
 
@@ -54,14 +65,14 @@ def check_policy(p):
         raise ValueError('Shell snapshot is unsupported')
 
 
-def remote_command(p, base_env):
+def remote_command(p, base_env, windows_home=None):
     check_policy(p)
     argv = p['argv']
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and '\x00' not in x for x in argv):
         raise ValueError('Invalid argv')
     if p.get('arg0') not in (None, argv[0], posixpath.basename(argv[0])):
         raise ValueError('Custom argv0 unsupported')
-    cwd = guest_path(p['cwd'])
+    cwd = guest_path(p['cwd'], windows_home)
     # Preserve actual Guest identity and PATH. Do not send Host environment/secrets.
     env = dict(base_env)
     for k, v in p.get('env', {}).items():
@@ -71,8 +82,9 @@ def remote_command(p, base_env):
 
 
 class Session:
-    def __init__(self, ws, ssh, info, env):
+    def __init__(self, ws, ssh, info, env, windows_home=None):
         self.ws, self.ssh, self.info, self.env = ws, ssh, info, env
+        self.windows_home = windows_home
         self.session_id = str(uuid.uuid4())
         self.procs = {}
         self.handles = {}
@@ -119,7 +131,7 @@ class Session:
         if method == 'process/start':
             if pid in self.procs:
                 raise ValueError('Duplicate processId')
-            cmd = remote_command(p, self.env)
+            cmd = remote_command(p, self.env, self.windows_home)
             ch = self.ssh.get_transport().open_session(timeout=10)
             tty = bool(p.get('tty'))
             try:
@@ -236,7 +248,7 @@ class Session:
 
     def fs(self, method, p):
         s = self.sftp
-        path = guest_path(p['path']) if 'path' in p else None
+        path = guest_path(p['path'], self.windows_home) if 'path' in p else None
         if method == 'fs/getMetadata':
             a = s.lstat(path) if p.get('followSymlinks') is False else s.stat(path)
             return {'isDirectory': stat.S_ISDIR(a.st_mode), 'isFile': stat.S_ISREG(a.st_mode),
@@ -369,6 +381,7 @@ def main():
     ap.add_argument('--user', default='tc')
     ap.add_argument('--key', type=Path)
     ap.add_argument('--known-hosts', type=Path, default=Path.home()/'.ssh'/'known_hosts')
+    ap.add_argument('--windows-home-alias', action='store_true', help='Allow the verified Guest home under the C: drive alias; never access Host files')
     args = ap.parse_args()
     ssh = paramiko.SSHClient()
     ssh.load_host_keys(str(args.known_hosts))
@@ -389,10 +402,15 @@ def main():
                 'temporaryDirectories': [uri('/tmp')], 'tempDir': uri('/tmp'), 'capabilities': {}}
         with ssh.open_sftp() as s:
             s.stat(cwd)
+        windows_home = home if args.windows_home_alias else None
+        if windows_home and (not windows_home.startswith('/home/') or posixpath.normpath(windows_home) != windows_home):
+            raise RuntimeError('Unexpected Guest home; refusing Windows alias')
+        if windows_home:
+            print('HOME ALIAS ENABLED: C:' + windows_home + ' -> ' + windows_home, flush=True)
         print('GUEST VERIFIED:', osname, machine, shell, cwd, flush=True)
         def handler(ws):
             try:
-                Session(ws, ssh, info, env).run()
+                Session(ws, ssh, info, env, windows_home).run()
             except Exception as e:
                 print('Connection ended:', type(e).__name__, str(e), flush=True)
         with serve(handler, '127.0.0.1', args.port, origins=[None], max_size=16*1024*1024, compression=None) as server:

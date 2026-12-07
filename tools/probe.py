@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Wire-level smoke test against the real Guest bridge, before launching Codex."""
+import argparse
 import base64
 import json
 import time
@@ -7,6 +8,9 @@ from websockets.sync.client import connect
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--windows-home-alias', action='store_true')
+    args = parser.parse_args()
     with connect('ws://127.0.0.1:8765', open_timeout=10) as ws:
         def rpc(id, method, params):
             ws.send(json.dumps({'id': id, 'method': method, 'params': params}))
@@ -29,8 +33,14 @@ def main():
         flags = next(line for line in cpu.splitlines() if line.startswith('flags')).split(':', 1)[1].split()
         assert 'sse2' not in flags
         print('Guest CPU:', next(line for line in cpu.splitlines() if line.startswith('model name')))
+        cwd = info['cwd']
+        if args.windows_home_alias:
+            assert cwd.startswith('file:///home/')
+            cwd = 'file:///C:' + cwd[len('file://'):]
+            assert rpc(6, 'fs/getMetadata', {'path': cwd})['isDirectory']
+            print('PASS: home alias metadata')
         rpc(4, 'process/start', {'processId': 'probe-1', 'argv': [info['shell']['path'], '-c', 'uname -m; uname -s; free -m; pwd'],
-                                'cwd': info['cwd'], 'env': {}, 'tty': False, 'pipeStdin': False, 'arg0': None})
+                                'cwd': cwd, 'env': {}, 'tty': False, 'pipeStdin': False, 'arg0': None})
         out = bytearray()
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -45,6 +55,8 @@ def main():
         report = out.decode(errors='replace')
         print(report)
         assert 'i686' in report and 'Linux' in report
+        from urllib.parse import unquote
+        assert unquote(info['cwd'][len('file://'):]) in report
         try:
             rpc(5, 'fs/readFile', {'path': 'file:///C:/Windows/win.ini'})
         except RuntimeError:
