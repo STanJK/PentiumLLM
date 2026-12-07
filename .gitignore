@@ -1,0 +1,15 @@
+*.iso
+*.gguf
+*.qcow2
+*.img
+*.raw
+*.tcz
+*.log
+*.pem
+*.key
+.env
+/logs/
+/build/
+/target/
+/vendor/
+__pycache__/
