@@ -1,0 +1,2 @@
+paramiko>=3.5,<5
+websockets>=14,<17
